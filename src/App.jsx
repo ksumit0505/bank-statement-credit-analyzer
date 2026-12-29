@@ -1,4 +1,6 @@
 import React, { useState, useMemo, useRef } from 'react';
+import * as pdfjsLib from 'pdfjs-dist';
+import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import {
   Upload,
   FileSpreadsheet,
@@ -10,9 +12,13 @@ import {
   Layers,
   TrendingUp,
   Wallet,
+  AlertCircle,
 } from 'lucide-react';
 
-// Generic dummy sample data (No real account/personal details)
+// Set Vite-compatible PDF.js worker
+pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+
+// Generic dummy sample data shown before any PDF is uploaded
 const SAMPLE_DATA = [
   { id: 1, postDate: '02-04-2025', valueDate: '02-04-2025', description: 'DEP TFR UPI/CR/100001/CLIENT A/SAMPLE/UPI', ref: '', amount: 25000.00, balance: '1,25,000.00CR', category: 'Non-Sweep Credit', page: 1 },
   { id: 2, postDate: '10-04-2025', valueDate: '10-04-2025', description: 'SWEEP TRF CREDT AUTO SWEEP DEPOSIT TRANSFER', ref: 'SWP001', amount: 50000.00, balance: '1,75,000.00CR', category: 'Sweep Credit', page: 2 },
@@ -39,6 +45,117 @@ const getMonthKey = (dateStr) => {
 const getMonthLabel = (key) => {
   const [mm, yyyy] = key.split('-');
   return `${MONTH_NAMES[mm] || mm} ${yyyy}`;
+};
+
+const parseAmount = (str) => {
+  if (!str) return 0;
+  const cleaned = str.replace(/,/g, '').replace(/(CR|DR)$/i, '').trim();
+  const val = parseFloat(cleaned);
+  return Number.isNaN(val) ? 0 : val;
+};
+
+// Reconstruct visual lines from pdfjs text items using Y coordinate grouping
+const extractLinesFromPage = (items) => {
+  const lineMap = new Map();
+  for (const item of items) {
+    if (!item.str || !item.str.trim()) continue;
+    const y = Math.round(item.transform[5] / 3) * 3;
+    const x = item.transform[4];
+    if (!lineMap.has(y)) lineMap.set(y, []);
+    lineMap.get(y).push({ x, str: item.str.trim() });
+  }
+  const sortedYs = Array.from(lineMap.keys()).sort((a, b) => b - a);
+  return sortedYs.map((y) => {
+    const parts = lineMap.get(y).sort((a, b) => a.x - b.x);
+    return parts.map((p) => p.str).join(' ').replace(/\s+/g, ' ').trim();
+  });
+};
+
+// Parse SBI / standard bank statement credit entries from reconstructed page lines
+const parseCreditsFromLines = (lines, pageNum, startId) => {
+  const results = [];
+  let id = startId;
+  const dateRegex = /^(\d{2}-\d{2}-\d{4})\s+(\d{2}-\d{2}-\d{4})\s+(.*)$/;
+  const trailingBalanceRegex = /(\d[\d,]*\.\d{2}(?:CR|DR))$/i;
+  const amountRegex = /(\d[\d,]*\.\d{2})/g;
+
+  let currentBlock = null;
+
+  const flushBlock = (block) => {
+    if (!block) return;
+    const text = block.text.replace(/\s+/g, ' ').trim();
+    const upper = text.toUpperCase();
+
+    // Skip obvious debit-only rows unless they are explicitly sweep/credit entries
+    const isExplicitCredit =
+      upper.includes('SWEEP TRF CREDT') ||
+      upper.includes('DEP TFR') ||
+      upper.includes('UPI/CR/') ||
+      upper.includes('CASH DEPOSIT') ||
+      upper.includes('CSH DEP') ||
+      upper.includes('INTEREST CREDIT') ||
+      upper.includes('CR/');
+
+    const isExplicitDebit =
+      upper.includes('WDL TFR') ||
+      upper.includes('UPI/DR/') ||
+      upper.includes('SWEEP TRF DEBIT') ||
+      upper.includes('ATM WDL');
+
+    if (isExplicitDebit && !isExplicitCredit) return;
+    if (!isExplicitCredit) return;
+
+    const balMatch = text.match(trailingBalanceRegex);
+    const balance = balMatch ? balMatch[1].toUpperCase() : '';
+    const withoutBal = balMatch ? text.slice(0, balMatch.index).trim() : text;
+
+    // Extract credit amount (last numeric amount before balance)
+    const allAmounts = Array.from(withoutBal.matchAll(amountRegex));
+    if (allAmounts.length === 0) return;
+
+    const lastAmtMatch = allAmounts[allAmounts.length - 1];
+    const amount = parseAmount(lastAmtMatch[1]);
+    if (amount <= 0) return;
+
+    const description = withoutBal.slice(0, lastAmtMatch.index).trim();
+    const category = upper.includes('SWEEP') ? 'Sweep Credit' : 'Non-Sweep Credit';
+
+    results.push({
+      id: id++,
+      postDate: block.postDate,
+      valueDate: block.valueDate,
+      description,
+      ref: '',
+      amount,
+      balance,
+      category,
+      page: pageNum,
+    });
+  };
+
+  for (const line of lines) {
+    const match = line.match(dateRegex);
+    if (match) {
+      flushBlock(currentBlock);
+      currentBlock = {
+        postDate: match[1],
+        valueDate: match[2],
+        text: match[3],
+      };
+    } else if (currentBlock) {
+      // Stop appending if hitting page footer/header noise
+      const u = line.toUpperCase();
+      if (u.startsWith('PAGE ') || u.startsWith('POST DATE') || u.includes('STATEMENT OF ACCOUNT')) {
+        flushBlock(currentBlock);
+        currentBlock = null;
+      } else {
+        currentBlock.text += ' ' + line;
+      }
+    }
+  }
+  flushBlock(currentBlock);
+
+  return { results, nextId: id };
 };
 
 export default function App() {
@@ -83,31 +200,59 @@ export default function App() {
     };
   }, [filteredData, sweepCredits, nonSweepCredits]);
 
-  const handleFileUpload = (e) => {
+  const handleFileUpload = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (file.size > 300 * 1024 * 1024) {
-      setUploadStatus({ type: 'error', msg: 'File size exceeds 300 MB limit.' });
-      return;
-    }
-    setFileName(file.name);
-    setUploadStatus({ type: 'uploading', msg: `Uploading ${file.name} (${(file.size / (1024 * 1024)).toFixed(2)} MB)...` });
-    setUploadProgress(20);
 
-    // Replace this simulated step with a fetch/axios POST call to your Node.js backend API
-    const timer = setInterval(() => {
-      setUploadProgress((prev) => {
-        if (prev >= 100) {
-          clearInterval(timer);
-          setUploadStatus({
-            type: 'success',
-            msg: `File ${file.name} ready. Connect your Node.js backend (/api/upload-pdf) to parse transactions dynamically.`,
-          });
-          return 100;
-        }
-        return prev + 20;
+    setFileName(file.name);
+    setSelectedMonth('ALL');
+    setUploadProgress(5);
+    setUploadStatus({ type: 'uploading', msg: `Reading ${file.name}...` });
+
+    try {
+      const arrayBuffer = await file.arrayBuffer();
+      const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+      const totalPages = pdf.numPages;
+
+      let allParsed = [];
+      let nextId = 1;
+
+      for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
+        const page = await pdf.getPage(pageNum);
+        const textContent = await page.getTextContent();
+        const lines = extractLinesFromPage(textContent.items);
+        const { results, nextId: updatedId } = parseCreditsFromLines(lines, pageNum, nextId);
+        allParsed = allParsed.concat(results);
+        nextId = updatedId;
+
+        setUploadProgress(Math.round((pageNum / totalPages) * 100));
+        setUploadStatus({
+          type: 'uploading',
+          msg: `Parsing page ${pageNum} of ${totalPages}... (${allParsed.length} credits found)`,
+        });
+      }
+
+      if (allParsed.length === 0) {
+        setTransactions([]);
+        setUploadStatus({
+          type: 'error',
+          msg: `No credit transactions detected in ${file.name}. If this is a scanned/image PDF, it needs OCR/backend parsing.`,
+        });
+      } else {
+        setTransactions(allParsed);
+        setActiveTab('Summary');
+        setUploadStatus({
+          type: 'success',
+          msg: `Parsed ${file.name}: ${allParsed.length} credit transactions found across ${totalPages} pages.`,
+        });
+      }
+    } catch (err) {
+      console.error(err);
+      setUploadStatus({
+        type: 'error',
+        msg: `Failed to parse ${file.name}: ${err.message || 'Unknown error'}`,
       });
-    }, 200);
+    }
   };
 
   const exportCSV = () => {
@@ -192,17 +337,20 @@ export default function App() {
             <input ref={fileInputRef} type="file" accept="application/pdf" onChange={handleFileUpload} style={{ display: 'none' }} />
             <Upload size={28} color="#2F5597" style={{ marginBottom: '6px' }} />
             <div style={{ fontWeight: 600, fontSize: '15px', color: '#1F3864' }}>
-              Upload Bank Statement PDF (Supports up to 200–300 MB)
+              Upload Bank Statement PDF (Parsed Live in Browser)
             </div>
             <div style={{ fontSize: '12px', color: '#64748b', marginTop: '4px' }}>
-              Showing demo sample data. Upload your PDF to analyze your transactions.
+              Best for text-based PDFs up to ~20–30 MB. Runs locally — your PDF never leaves your browser.
             </div>
             {uploadStatus && (
-              <div style={{ marginTop: '10px', fontSize: '13px', fontWeight: 600, color: uploadStatus.type === 'error' ? '#b91c1c' : '#166534' }}>
-                {uploadStatus.msg}
+              <div style={{ marginTop: '10px', fontSize: '13px', fontWeight: 600, color: uploadStatus.type === 'error' ? '#b91c1c' : '#166534', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '4px' }}>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                  {uploadStatus.type === 'error' && <AlertCircle size={15} />}
+                  {uploadStatus.msg}
+                </span>
                 {uploadStatus.type === 'uploading' && (
-                  <div style={{ width: '240px', height: '6px', background: '#cbd5e1', borderRadius: '4px', margin: '8px auto 0', overflow: 'hidden' }}>
-                    <div style={{ width: `${uploadProgress}%`, height: '100%', background: '#2F5597' }} />
+                  <div style={{ width: '260px', height: '6px', background: '#cbd5e1', borderRadius: '4px', marginTop: '4px', overflow: 'hidden' }}>
+                    <div style={{ width: `${uploadProgress}%`, height: '100%', background: '#2F5597', transition: 'width 0.15s' }} />
                   </div>
                 )}
               </div>

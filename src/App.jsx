@@ -59,7 +59,7 @@ const extractLinesFromPage = (items) => {
   const lineMap = new Map();
   for (const item of items) {
     if (!item.str || !item.str.trim()) continue;
-    const y = Math.round(item.transform[5] / 3) * 3;
+    const y = Math.round(item.transform[5] / 5) * 5;
     const x = item.transform[4];
     if (!lineMap.has(y)) lineMap.set(y, []);
     lineMap.get(y).push({ x, str: item.str.trim() });
@@ -71,12 +71,18 @@ const extractLinesFromPage = (items) => {
   });
 };
 
-// Parse SBI / standard bank statement credit entries from reconstructed page lines
+// Flexible parser supporting multiple bank date formats (DD-MM-YYYY, DD/MM/YYYY, DD Mon YYYY)
 const parseCreditsFromLines = (lines, pageNum, startId) => {
   const results = [];
   let id = startId;
-  const dateRegex = /^(\d{2}-\d{2}-\d{4})\s+(\d{2}-\d{2}-\d{4})\s+(.*)$/;
-  const trailingBalanceRegex = /(\d[\d,]*\.\d{2}(?:CR|DR))$/i;
+
+  // Debug: Page 1 ke pehle 30 lines console mein dikhayega
+  if (pageNum === 1) {
+    console.log('=== PAGE 1 EXTRACTED LINES ===', lines.slice(0, 30));
+  }
+
+  const datePattern = /^(\d{2}[-\/]\d{2}[-\/]\d{4}|\d{2}\s+[A-Za-z]{3}\s+\d{4})(?:\s+(\d{2}[-\/]\d{2}[-\/]\d{4}|\d{2}\s+[A-Za-z]{3}\s+\d{4}))?\s+(.*)$/;
+  const trailingBalanceRegex = /(\d[\d,]*\.\d{2}\s*(?:CR|DR))$/i;
   const amountRegex = /(\d[\d,]*\.\d{2})/g;
 
   let currentBlock = null;
@@ -86,9 +92,9 @@ const parseCreditsFromLines = (lines, pageNum, startId) => {
     const text = block.text.replace(/\s+/g, ' ').trim();
     const upper = text.toUpperCase();
 
-    // Skip obvious debit-only rows unless they are explicitly sweep/credit entries
     const isExplicitCredit =
       upper.includes('SWEEP TRF CREDT') ||
+      upper.includes('SWEEP DEPOSIT') ||
       upper.includes('DEP TFR') ||
       upper.includes('UPI/CR/') ||
       upper.includes('CASH DEPOSIT') ||
@@ -106,10 +112,9 @@ const parseCreditsFromLines = (lines, pageNum, startId) => {
     if (!isExplicitCredit) return;
 
     const balMatch = text.match(trailingBalanceRegex);
-    const balance = balMatch ? balMatch[1].toUpperCase() : '';
+    const balance = balMatch ? balMatch[1].replace(/\s+/g, '').toUpperCase() : '';
     const withoutBal = balMatch ? text.slice(0, balMatch.index).trim() : text;
 
-    // Extract credit amount (last numeric amount before balance)
     const allAmounts = Array.from(withoutBal.matchAll(amountRegex));
     if (allAmounts.length === 0) return;
 
@@ -134,16 +139,15 @@ const parseCreditsFromLines = (lines, pageNum, startId) => {
   };
 
   for (const line of lines) {
-    const match = line.match(dateRegex);
+    const match = line.match(datePattern);
     if (match) {
       flushBlock(currentBlock);
       currentBlock = {
-        postDate: match[1],
-        valueDate: match[2],
+        postDate: match[1].replace(/\//g, '-'),
+        valueDate: (match[2] || match[1]).replace(/\//g, '-'),
         text: match[3],
       };
     } else if (currentBlock) {
-      // Stop appending if hitting page footer/header noise
       const u = line.toUpperCase();
       if (u.startsWith('PAGE ') || u.startsWith('POST DATE') || u.includes('STATEMENT OF ACCOUNT')) {
         flushBlock(currentBlock);
@@ -236,7 +240,7 @@ export default function App() {
         setTransactions([]);
         setUploadStatus({
           type: 'error',
-          msg: `No credit transactions detected in ${file.name}. If this is a scanned/image PDF, it needs OCR/backend parsing.`,
+          msg: `No credit transactions detected in ${file.name}. Open DevTools (F12 → Console) to check extracted lines, or use OCR if this is a scanned PDF.`,
         });
       } else {
         setTransactions(allParsed);

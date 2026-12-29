@@ -1,6 +1,7 @@
 import React, { useState, useMemo, useRef } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import { createWorker } from 'tesseract.js';
 import {
   Upload,
   FileSpreadsheet,
@@ -71,12 +72,30 @@ const extractLinesFromPage = (items) => {
   });
 };
 
+// Render a PDF page to an offscreen canvas and extract lines via Tesseract OCR
+const extractLinesViaOCR = async (page, worker) => {
+  const viewport = page.getViewport({ scale: 2.0 });
+  const canvas = document.createElement('canvas');
+  canvas.width = viewport.width;
+  canvas.height = viewport.height;
+  const ctx = canvas.getContext('2d');
+  await page.render({ canvasContext: ctx, viewport }).promise;
+
+  const { data } = await worker.recognize(canvas);
+  canvas.width = 0;
+  canvas.height = 0;
+
+  return (data.text || '')
+    .split('\n')
+    .map((l) => l.replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+};
+
 // Flexible parser supporting multiple bank date formats (DD-MM-YYYY, DD/MM/YYYY, DD Mon YYYY)
 const parseCreditsFromLines = (lines, pageNum, startId) => {
   const results = [];
   let id = startId;
 
-  // Debug: Page 1 ke pehle 30 lines console mein dikhayega
   if (pageNum === 1) {
     console.log('=== PAGE 1 EXTRACTED LINES ===', lines.slice(0, 30));
   }
@@ -95,6 +114,7 @@ const parseCreditsFromLines = (lines, pageNum, startId) => {
     const isExplicitCredit =
       upper.includes('SWEEP TRF CREDT') ||
       upper.includes('SWEEP DEPOSIT') ||
+      upper.includes('SWEEP TRF CR') ||
       upper.includes('DEP TFR') ||
       upper.includes('UPI/CR/') ||
       upper.includes('CASH DEPOSIT') ||
@@ -213,6 +233,8 @@ export default function App() {
     setUploadProgress(5);
     setUploadStatus({ type: 'uploading', msg: `Reading ${file.name}...` });
 
+    let ocrWorker = null;
+
     try {
       const arrayBuffer = await file.arrayBuffer();
       const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
@@ -220,34 +242,55 @@ export default function App() {
 
       let allParsed = [];
       let nextId = 1;
+      let usedOCR = false;
 
       for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
         const page = await pdf.getPage(pageNum);
         const textContent = await page.getTextContent();
-        const lines = extractLinesFromPage(textContent.items);
+        let lines = extractLinesFromPage(textContent.items);
+
+        // If no selectable text found, fallback to Tesseract OCR for scanned PDFs
+        if (lines.length === 0) {
+          usedOCR = true;
+          if (!ocrWorker) {
+            setUploadStatus({
+              type: 'uploading',
+              msg: `Scanned PDF detected. Initializing OCR engine...`,
+            });
+            ocrWorker = await createWorker('eng');
+          }
+          setUploadStatus({
+            type: 'uploading',
+            msg: `OCR scanning page ${pageNum} of ${totalPages}... (${allParsed.length} credits found)`,
+          });
+          lines = await extractLinesViaOCR(page, ocrWorker);
+        }
+
         const { results, nextId: updatedId } = parseCreditsFromLines(lines, pageNum, nextId);
         allParsed = allParsed.concat(results);
         nextId = updatedId;
 
         setUploadProgress(Math.round((pageNum / totalPages) * 100));
-        setUploadStatus({
-          type: 'uploading',
-          msg: `Parsing page ${pageNum} of ${totalPages}... (${allParsed.length} credits found)`,
-        });
+        if (!usedOCR) {
+          setUploadStatus({
+            type: 'uploading',
+            msg: `Parsing page ${pageNum} of ${totalPages}... (${allParsed.length} credits found)`,
+          });
+        }
       }
 
       if (allParsed.length === 0) {
         setTransactions([]);
         setUploadStatus({
           type: 'error',
-          msg: `No credit transactions detected in ${file.name}. Open DevTools (F12 → Console) to check extracted lines, or use OCR if this is a scanned PDF.`,
+          msg: `No credit transactions detected in ${file.name}. Open DevTools (F12 → Console) to check extracted lines.`,
         });
       } else {
         setTransactions(allParsed);
         setActiveTab('Summary');
         setUploadStatus({
           type: 'success',
-          msg: `Parsed ${file.name}: ${allParsed.length} credit transactions found across ${totalPages} pages.`,
+          msg: `Parsed ${file.name}${usedOCR ? ' (via OCR)' : ''}: ${allParsed.length} credit transactions found across ${totalPages} pages.`,
         });
       }
     } catch (err) {
@@ -256,6 +299,10 @@ export default function App() {
         type: 'error',
         msg: `Failed to parse ${file.name}: ${err.message || 'Unknown error'}`,
       });
+    } finally {
+      if (ocrWorker) {
+        await ocrWorker.terminate();
+      }
     }
   };
 
@@ -341,10 +388,10 @@ export default function App() {
             <input ref={fileInputRef} type="file" accept="application/pdf" onChange={handleFileUpload} style={{ display: 'none' }} />
             <Upload size={28} color="#2F5597" style={{ marginBottom: '6px' }} />
             <div style={{ fontWeight: 600, fontSize: '15px', color: '#1F3864' }}>
-              Upload Bank Statement PDF (Parsed Live in Browser)
+              Upload Bank Statement PDF (Text + Scanned OCR Supported)
             </div>
             <div style={{ fontSize: '12px', color: '#64748b', marginTop: '4px' }}>
-              Best for text-based PDFs up to ~20–30 MB. Runs locally — your PDF never leaves your browser.
+              Runs locally in your browser — your PDF never leaves your device. Scanned PDFs take ~1–2 mins to OCR.
             </div>
             {uploadStatus && (
               <div style={{ marginTop: '10px', fontSize: '13px', fontWeight: 600, color: uploadStatus.type === 'error' ? '#b91c1c' : '#166534', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '4px' }}>
